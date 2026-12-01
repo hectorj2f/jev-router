@@ -234,7 +234,15 @@ def rung_of(need: float, tiers: list[str]) -> str:
 
 
 def nearest_tier(tier: str, avail: list[str], ladder: list[str] | None = None) -> str:
-    """`tier` if it is served, else the next one up. Never silently cheaper."""
+    """`tier` if it is served, else the next one up.
+
+    Never *picks* cheaper: the loop only ever walks upward. The last resort
+    returns the dearest served rung, and is reached only when `tier` and
+    everything above it is unserved -- so there is nothing upward left to pick
+    and the closest available rung is below. That is not a downgrade the score
+    asked for: `wanted` records what it actually wanted, and decide() still has
+    to clear the downgrade gate before acting on the difference.
+    """
     ladder = ladder if ladder is not None else TIERS
     for t in ladder[ladder.index(tier):]:
         if t in avail:
@@ -375,9 +383,20 @@ def decide(ans: dict, default: str | None = None, tiers: list[str] | None = None
     cheap, mid, dear = prov.TIERS
     default = default if default is not None else mid
     avail = tiers if tiers is not None else available_tiers(prov)
-    # Nothing known to be serviceable: the one model we can be sure this
-    # endpoint serves is the one the session is already running on. Clamping to
-    # it makes every decision a no-op rather than a guess.
+    # The one model this endpoint is known to serve is the one the session is
+    # already running on, so the default belongs in `avail` whether or not the
+    # probe record mentions it -- a record is a measurement from the past, and
+    # the running session is an observation from now.
+    #
+    # Without this, a stale record turned the session's own tier into an
+    # unserved one and every decision into a downgrade: measured on six live
+    # dispatches, `wanted` opus became `suggested` sonnet at need 0.77-0.89,
+    # and the only thing standing between a need-0.89 task and Sonnet was the
+    # confidence gate reading 0.47-0.69 against a 0.70 bar. That is safety by
+    # luck. Filtered through TIERS so `avail` stays in ladder order, which is
+    # what makes nearest_tier's last resort the dearest served rung.
+    if default in prov.TIERS:
+        avail = [t for t in prov.TIERS if t in avail or t == default]
     avail = avail or [default]
     depth = ans["depth"]["score"] / (len(QUESTIONS["depth"]["criteria"]) - 1)
     breadth = ans["breadth"]["score"] / (len(QUESTIONS["breadth"]["criteria"]) - 1)
@@ -453,8 +472,25 @@ def route(state: str, default: str | None = None, cache: bool = True) -> dict:
     probabilities a different gate cannot be replayed over past dispatches, and
     every threshold change would have to be judged on new traffic only.
     """
+    # The ladder, before the round trip rather than inside decide() after it.
+    # Until this guard existed, a ladder with nothing to route between still
+    # paid the full network call, the full latency and the full disclosure for
+    # an outcome that was fixed before the question was asked -- reachable from
+    # a rejected JEV_TIERS, a failed probe, or a record gone wholly stale, all
+    # three of which make available_tiers() return empty. probe.py already
+    # prints "fewer than two tiers means there is nothing to route between";
+    # this is the policy acting on it rather than restating it.
+    tier = default if default is not None else PROVIDER.TIERS[1]
+    avail = available_tiers()
+    if len(set(avail) | {tier}) < 2:
+        return {"model": tier, "effort": PROVIDER.EFFORT.get(tier),
+                "why": "ladder has nothing to route between"}
+
     meta = ask_meta(state, cache=cache)
-    plan = decide(meta["answers"], default=default)
+    # Handed down rather than read again inside decide(): one read means the
+    # guard above and the decision below cannot disagree about the ladder, and
+    # the file and environment are consulted once per dispatch instead of twice.
+    plan = decide(meta["answers"], default=default, tiers=avail)
     plan["jev"] = {
         "model": meta["model"],
         "requested": meta["requested"],

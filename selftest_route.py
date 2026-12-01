@@ -23,6 +23,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import urllib.error
 
@@ -552,6 +553,170 @@ def _run(tmp: pathlib.Path, cases: list) -> None:
               got == ["sonnet", "opus"] and "sonet" in warned, f"{got} {warned!r}")
     finally:
         (policy.CACHE_DIR / "tiers.json").unlink()
+
+    # --- the ladder is read before the round trip, not after it --------------
+    # decide() reads available_tiers() itself, so a ladder with nothing to
+    # route between used to pay the full network call, the full latency and the
+    # full disclosure for an outcome that was fixed before the question was
+    # asked. probe.py has always printed the warning; the policy now acts on it.
+    def asks_jev(avail, default):
+        calls = []
+
+        def counted(state, questions, model=None):
+            calls.append(1)
+            return copy.deepcopy(REAL)
+        with patched(policy, "available_tiers", lambda prov=None: list(avail)), \
+                patched(policy, "system_one", counted):
+            plan = policy.route("a task", default=default, cache=False)
+        return len(calls), plan
+
+    n, plan = asks_jev([], "opus")
+    check("route: an empty ladder is not worth a round trip",
+          n == 0 and plan["model"] == "opus"
+          and "nothing to route" in plan.get("why", ""), f"{n} calls, {plan}")
+    n, plan = asks_jev(["opus"], "opus")
+    check("route: nor one rung that is the rung already in use",
+          n == 0 and plan["model"] == "opus", f"{n} calls, {plan}")
+    n, _ = asks_jev(["sonnet"], "opus")
+    check("route: but one rung below the session's own can still change it",
+          n == 1, f"{n} calls")
+    n, _ = asks_jev(["haiku", "sonnet", "opus"], "sonnet")
+    check("route: and a full ladder always asks", n == 1, f"{n} calls")
+
+    # --- the session's own tier is an observation, not a record -------------
+    # A probe record that omits the tier the session is running on is a record
+    # the session contradicts. Before this, `wanted` opus became `suggested`
+    # sonnet -- a downgrade -- so the only thing between a need-0.89 dispatch
+    # and Sonnet was the confidence gate, measured at 0.47-0.69 against a 0.70
+    # bar on six live dispatches. One hundredth of a point is not a safety
+    # margin, and the record was wrong rather than the task being easy.
+    hard = {"depth": {"score": 4, "confidence": 0.5},
+            "breadth": {"score": 4, "confidence": 0.5},
+            "mechanical": {"noul": 0.0},
+            "irreversible": {"noul": 0.0},
+            "ambiguous": {"noul": 0.0}}
+    plan = policy.decide(copy.deepcopy(hard), default="opus", tiers=["sonnet"])
+    check("decide: a record omitting the running tier does not unserve it",
+          "opus" in plan["tiers"], str(plan["tiers"]))
+    check("decide: so top-rung work is not re-read as a downgrade",
+          plan["wanted"] == plan["suggested"] == plan["model"] == "opus",
+          f"wanted {plan['wanted']} suggested {plan['suggested']} "
+          f"model {plan['model']}")
+    check("decide: and the ladder it reports stays in ladder order",
+          plan["tiers"] == [t for t in policy.TIERS if t in plan["tiers"]],
+          str(plan["tiers"]))
+    # nearest_tier's last resort, which only reads as "the dearest served"
+    # while `avail` is in ladder order -- so the two cases belong together.
+    check("nearest_tier: the last resort is the dearest served, not the cheapest",
+          policy.nearest_tier("opus", ["haiku", "sonnet"], policy.TIERS) == "sonnet",
+          policy.nearest_tier("opus", ["haiku", "sonnet"], policy.TIERS))
+
+    # --- an expired log is archived, not destroyed --------------------------
+    # These records are the only corpus pairing a task with the answer it was
+    # scored by and the decision that came out, and the subagent transcripts
+    # they join against never expire. The unlink this replaces destroyed 138 of
+    # them -- scorer calls already paid for -- and nothing noticed, because
+    # every reader globs the live directory only.
+    decisions.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    stale = decisions.LOG_DIR / "expired-session.jsonl"
+    # A whole record rather than a stub: the end-to-end cases below render this
+    # through explain.py, which reads fields a stub does not carry.
+    kept = {"at": 1.0, "label": "kept", "default": "opus", "task": "t",
+            "task_len": 1,
+            **policy.decide(REAL["answers"], default="opus",
+                            tiers=["haiku", "sonnet", "opus"])}
+    stale.write_text(json.dumps(kept) + "\n")
+    os.utime(stale, (time.time() - decisions.RETENTION - 86_400,) * 2)
+    with patched(decisions, "_pruned", False):
+        decisions._prune()
+    archived = decisions.LOG_DIR / "archive" / "expired-session.jsonl"
+    check("prune: an expired log leaves the live directory",
+          not stale.exists(), "still live")
+    check("prune: and survives under archive/, record intact",
+          archived.is_file() and "kept" in archived.read_text(),
+          f"exists={archived.exists()}")
+    check("prune: archive/ is outside the glob every reader uses",
+          "expired-session" not in [s["session"] for s in decisions.sessions()],
+          str([s["session"] for s in decisions.sessions()]))
+    # A window of nothing would delete on the next write, so a value that is
+    # not a positive number of seconds has to mean the default, not zero.
+    for raw in ("abc", "0", "-5", ""):
+        with env(JEV_DECISIONS_RETENTION=raw):
+            got = decisions._retention_from_env()
+        check(f"retention: {raw!r} means the default, not a window of nothing",
+              got == 90 * 24 * 3600, str(got))
+    with env(JEV_DECISIONS_RETENTION="3600"):
+        check("retention: a positive value is honoured",
+              decisions._retention_from_env() == 3600,
+              str(decisions._retention_from_env()))
+
+    # --- an archived log can be read back, but only when asked for ----------
+    # Preserving the records is half the job: a corpus nothing can open is not
+    # a population. Both readers take --archive, and the default stays
+    # live-only so every existing read is untouched.
+    got = decisions.read("expired-session", archived=True)
+    check("read: --archive reaches a session the window moved aside",
+          [r.get("label") for r in got] == ["kept"], str(got))
+    check("read: and without it an archived log stays invisible",
+          decisions.read("expired-session") == [],
+          str(decisions.read("expired-session")))
+    listed = {s["session"]: s for s in decisions.sessions(archived=True)}
+    check("sessions: --archive lists it, marked as archived",
+          listed.get("expired-session", {}).get("archived") is True
+          and listed["expired-session"]["count"] == 1,
+          str(listed.get("expired-session")))
+    check("sessions: and without it the listing is unchanged",
+          "expired-session" not in [s["session"] for s in decisions.sessions()],
+          str([s["session"] for s in decisions.sessions()]))
+
+    # One session, two files: the halves join rather than hiding each other,
+    # and a live half means the session is not reported as archived.
+    later = {**kept, "at": 2.0, "label": "later"}
+    (decisions.LOG_DIR / "expired-session.jsonl").write_text(
+        json.dumps(later) + "\n")
+    both = decisions.read("expired-session", archived=True)
+    check("read: a session with both halves reads the archived records first",
+          [r.get("label") for r in both] == ["kept", "later"],
+          str([r.get("label") for r in both]))
+    entry = {s["session"]: s
+             for s in decisions.sessions(archived=True)}["expired-session"]
+    check("sessions: both halves are one session, with the counts added",
+          entry["count"] == 2 and entry["archived"] is False, str(entry))
+
+    # Expiring twice must not drop the first half. `p.replace(dest)` did, which
+    # is the same loss the unlink was changed to stop, one window later.
+    os.utime(decisions.LOG_DIR / "expired-session.jsonl",
+             (time.time() - decisions.RETENTION - 86_400,) * 2)
+    with patched(decisions, "_pruned", False):
+        decisions._prune()
+    joined = decisions.read("expired-session", archived=True)
+    check("prune: archiving one session twice joins the halves, losing neither",
+          [r.get("label") for r in joined] == ["kept", "later"],
+          str([r.get("label") for r in joined]))
+
+    # End to end, through the flag a reader actually types.
+    def explain_archive(*extra):
+        return subprocess.run(
+            [sys.executable, str(HERE / "explain.py"),
+             "--session", "expired-session", *extra],
+            capture_output=True, text=True, timeout=60,
+            env={**os.environ, "JEV_DECISIONS_DIR": str(decisions.LOG_DIR)})
+
+    shown = explain_archive("--archive")
+    check("explain: --archive opens a log past the retention window",
+          shown.returncode == 0 and "kept" in shown.stdout,
+          (shown.stderr or shown.stdout)[-160:])
+    hidden = explain_archive()
+    check("explain: without it, an archived session reads as having none",
+          hidden.returncode == 0 and "no decisions recorded" in hidden.stdout,
+          (hidden.stderr or hidden.stdout)[-160:])
+    swept = subprocess.run(
+        [sys.executable, str(HERE / "replay.py"), "--all", "--archive"],
+        capture_output=True, text=True, timeout=60,
+        env={**os.environ, "JEV_DECISIONS_DIR": str(decisions.LOG_DIR)})
+    check("replay: --all --archive reaches the archived population",
+          swept.returncode == 0 and "expired-session" in swept.stdout,
+          (swept.stderr or swept.stdout)[-160:])
 
     # --- the state cap is applied once, where every path reaches it ----------
     seen = {}

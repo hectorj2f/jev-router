@@ -79,6 +79,9 @@ def main() -> None:
                    help="a session other than the most recent")
     p.add_argument("--sessions", action="store_true",
                    help="list every session with a log")
+    p.add_argument("--archive", action="store_true",
+                   help="include sessions the retention window moved into "
+                        "archive/ (decisions.RETENTION, 90 days by default)")
     p.add_argument("--last", action="store_true",
                    help="everything behind the most recent decision")
     p.add_argument("--json", action="store_true", help="the records themselves")
@@ -87,11 +90,14 @@ def main() -> None:
                         "(replay.py; `*` marks a disagreement)")
     args = p.parse_args()
 
-    known = decisions.sessions()
+    known = decisions.sessions(archived=args.archive)
     if not known:
         print("Nothing recorded yet. Either front end writes one entry per\n"
               "subagent dispatch, so this fills up on its own; by hand, pass\n"
-              "./route.py a --session to write under.")
+              "./route.py a --session to write under."
+              + ("" if args.archive else
+                 "\nIf a session has aged past the retention window, --archive "
+                 "reads it."))
         return
 
     # --replay only has a column to add to the table view. Silently dropping it
@@ -110,7 +116,7 @@ def main() -> None:
     # Newest by write time, because the shell has no way to know which session
     # it was run from. The mod passes --session and never relies on this.
     session = args.session or known[0]["session"]
-    recs = decisions.read(session)
+    recs = decisions.read(session, archived=args.archive)
     if not recs:
         print(f"no decisions recorded for session {session}")
         return
