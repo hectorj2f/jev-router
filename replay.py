@@ -394,6 +394,10 @@ def main() -> None:
         description="replay a different downgrade gate over logged decisions")
     p.add_argument("--session", default="", help="a session other than the newest")
     p.add_argument("--all", action="store_true", help="every session on disk")
+    p.add_argument("--archive", action="store_true",
+                   help="also the sessions the retention window moved into "
+                        "archive/. The population a swept bar wants is mostly "
+                        "in there once a log is older than the window")
     p.add_argument("--tau", action="append", default=[], metavar="BAR",
                    help=f"downgrade bar: a number, or 'from>to=number'. "
                         f"Default {TAU}, and unmeasured")
@@ -430,23 +434,28 @@ def main() -> None:
         # above, one flag over.
         raise SystemExit("--sweep prints its own table; it has no --json form")
 
-    known = decisions.sessions()
+    known = decisions.sessions(archived=args.archive)
     if not known:
         raise SystemExit(
             "Nothing recorded yet. Either front end writes one entry per\n"
-            "dispatch, so this fills up on its own.")
+            "dispatch, so this fills up on its own."
+            + ("" if args.archive else
+               "\nIf the logs have aged past the retention window, --archive "
+               "reads them."))
 
     picked = ([s["session"] for s in known] if args.all
               else [args.session or known[0]["session"]])
 
     if args.sweep:
-        every = [r for s in picked for r in decisions.read(s)]
+        every = [r for s in picked
+                 for r in decisions.read(s, archived=args.archive)]
         sweep(every, args.up_bar)
         return
 
     if args.json:
         out = {s: [{k: v for k, v in r.items() if k != "rec"}
-                   for r in rows(decisions.read(s), taus, args.up_bar)]
+                   for r in rows(decisions.read(s, archived=args.archive),
+                                 taus, args.up_bar)]
                for s in picked}
         # allow_nan=False: the default emits a bare NaN token, which is not
         # JSON -- JSON.parse rejects it and jq silently reads it as null. If
@@ -457,7 +466,7 @@ def main() -> None:
         return
 
     for s in picked:
-        recs = decisions.read(s)
+        recs = decisions.read(s, archived=args.archive)
         if not recs:
             # Distinct from an empty session: explain.py says the same thing
             # rather than exiting 0 on a typo'd id.
